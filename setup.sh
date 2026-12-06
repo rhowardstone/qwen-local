@@ -162,6 +162,14 @@ do_install_ollama() {
       error "Homebrew not found. Install it from https://brew.sh then re-run this script.\nOr download Ollama directly from https://ollama.com/download"
     fi
   else
+    if ! command -v zstd &>/dev/null; then
+      info "Installing zstd (required by the Ollama installer)..."
+      if   command -v apt-get &>/dev/null; then sudo apt-get install -y zstd || { sudo apt-get update && sudo apt-get install -y zstd; }
+      elif command -v dnf     &>/dev/null; then sudo dnf install -y zstd
+      elif command -v pacman  &>/dev/null; then sudo pacman -S --noconfirm zstd
+      else error "Please install zstd, then re-run this script."
+      fi
+    fi
     curl -fsSL https://ollama.com/install.sh | sh
   fi
   success "Ollama installed"
@@ -187,27 +195,49 @@ ensure_ollama_running() {
   fi
 }
 
-# ── setup Claude Code aliases in Ollama ──────────────────────────────────────
-setup_claude_aliases() {
-  local model=$1
-  info "Creating Claude Code model aliases..."
-  ollama cp "$model" claude-sonnet-4-6 2>/dev/null && success "claude-sonnet-4-6 → $model"
-  ollama cp "$model" claude-haiku-4-5  2>/dev/null && success "claude-haiku-4-5  → $model"
-  # If 14b is available, use it for opus
-  if ollama list 2>/dev/null | grep -q "qwen3:14b" && [[ "$model" != "qwen3:14b" ]]; then
-    ollama cp qwen3:14b claude-opus-4-5 2>/dev/null && success "claude-opus-4-5   → qwen3:14b"
-  else
-    ollama cp "$model" claude-opus-4-5 2>/dev/null && success "claude-opus-4-5   → $model"
+# ── build a "qwen-local" model with a big enough context window ─────────────
+#  Claude Code's system prompt + tool definitions are ~15k tokens. Ollama's
+#  default context (4k) silently truncates that and the model replies with
+#  garbage, so we bake a larger num_ctx into a derived model.
+LOCAL_MODEL="qwen-local"
+
+pick_ctx() {
+  local vram=$1
+  if [[ $vram -ge 20 ]]; then echo 65536; else echo 32768; fi
+}
+
+create_local_model() {
+  local model=$1 ctx=$2 mf
+  info "Creating ${LOCAL_MODEL} (${model}, ${ctx}-token context)..."
+  mf=$(mktemp)
+  printf 'FROM %s\nPARAMETER num_ctx %s\n' "$model" "$ctx" > "$mf"
+  if ! ollama create "$LOCAL_MODEL" -f "$mf" >/dev/null; then
+    rm -f "$mf"; error "ollama create failed"
   fi
+  rm -f "$mf"
+  success "${LOCAL_MODEL} → ${model} (num_ctx ${ctx})"
 }
 
 # ── write env helper ──────────────────────────────────────────────────────────
+#  Without ANTHROPIC_MODEL & co., Claude Code requests whatever model your
+#  account/settings default to (e.g. claude-opus-*), which Ollama doesn't
+#  have → "There's an issue with the selected model". Pin every slot.
 write_env_file() {
-  cat > .env.qwen-local <<'EOF'
+  local ctx=$1
+  cat > .env.qwen-local <<EOF
 # Source this to use Claude Code with your local Qwen model:
 #   source .env.qwen-local && claude
 export ANTHROPIC_BASE_URL=http://localhost:11434
 export ANTHROPIC_AUTH_TOKEN=ollama
+export ANTHROPIC_API_KEY=
+export ANTHROPIC_MODEL=${LOCAL_MODEL}
+export ANTHROPIC_DEFAULT_OPUS_MODEL=${LOCAL_MODEL}
+export ANTHROPIC_DEFAULT_SONNET_MODEL=${LOCAL_MODEL}
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=${LOCAL_MODEL}
+export ANTHROPIC_SMALL_FAST_MODEL=${LOCAL_MODEL}
+export CLAUDE_CODE_SUBAGENT_MODEL=${LOCAL_MODEL}
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=${ctx}
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 EOF
   success "Wrote .env.qwen-local"
 }
@@ -252,8 +282,9 @@ print_claude_instructions() {
   echo
   echo -e "  Or inline:"
   echo
-  echo -e "    ${C}ANTHROPIC_BASE_URL=http://localhost:11434 \\${N}"
-  echo -e "    ${C}ANTHROPIC_AUTH_TOKEN=ollama \\${N}"
+  echo -e "    ${C}ANTHROPIC_BASE_URL=http://localhost:11434${N} \\\\"
+  echo -e "    ${C}ANTHROPIC_AUTH_TOKEN=ollama ANTHROPIC_API_KEY=${N} \\\\"
+  echo -e "    ${C}ANTHROPIC_MODEL=${LOCAL_MODEL}${N} \\\\"
   echo -e "    ${C}claude${N}"
   echo
   echo -e "  ${Y}Note:${N} this routes Claude Code through your local"
@@ -330,11 +361,13 @@ main() {
   ollama pull "$model"
   success "Model ready"
 
-  # Claude Code aliases
-  setup_claude_aliases "$model"
+  # Model with a context window big enough for Claude Code
+  local ctx
+  ctx=$(pick_ctx "$vram")
+  create_local_model "$model" "$ctx"
 
   # .env file
-  write_env_file
+  write_env_file "$ctx"
 
   # Chat UI
   start_chat_ui
